@@ -51,7 +51,7 @@ async function runGit(
 export async function detectGitEmail(
   cwd?: string,
 ): Promise<string | null> {
-  if (cwd !== undefined && !(await isGitDirectory(cwd))) {
+  if (!(await isGitDirectory(cwd))) {
     return null;
   }
   return runGit(['config', '--get', 'user.email'], cwd);
@@ -65,7 +65,7 @@ export async function detectGitEmail(
 export async function detectGitName(
   cwd?: string,
 ): Promise<string | null> {
-  if (cwd !== undefined && !(await isGitDirectory(cwd))) {
+  if (!(await isGitDirectory(cwd))) {
     return null;
   }
   return runGit(['config', '--get', 'user.name'], cwd);

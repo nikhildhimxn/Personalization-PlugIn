@@ -61,13 +61,17 @@ export function normalizeIdentity(value: string): string {
  *   "C:\\Users\\proj"       -> "c:/users/proj"
  */
 export function normalizeRepoId(path: string): string {
-  return path
+  const normalized = path
     .replace(/\\/g, '/')
     .replace(/\/+$/, '')
     .toLowerCase()
     .replace(UNSAFE_REPO_CHARS, '-')
     .replace(COLLAPSE_DASHES, '-')
     .replace(TRIM_DASHES, '');
+  if (normalized.length === 0 && path.trim() === '/') {
+    return '/';
+  }
+  return normalized;
 }
 
 /** Validate that a normalized identity is non-empty and contains no colons. */

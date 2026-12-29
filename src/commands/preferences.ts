@@ -173,15 +173,27 @@ function extractArgs(promptText: string, commandName: string): string {
   return rest.trim();
 }
 
+/** Strip matching outer single or double quotes from a parsed value. */
+function stripOuterQuotes(value: string): string {
+  if (
+    value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'")))
+  ) {
+    return value.slice(1, -1);
+  }
+  return value;
+}
+
 /** Parse key=value pairs from a space-separated string.
  *
  * Supports multi-word values: `tone=friendly and helpful language=en`
  * yields `{ tone: 'friendly and helpful', language: 'en' }`.
- * Tokens without `=` that follow a key are treated as value continuations.
+ * Also strips matching outer quotes (`tone="friendly and helpful"`).
  */
 function parseKeyValues(text: string): Record<string, string> {
   const result: Record<string, string> = {};
-  const tokens = text.split(/\s+/);
+  const tokens = text.split(/\s+/).filter((t) => t.length > 0);
   let currentKey: string | null = null;
   let currentValue: string[] = [];
 
@@ -190,7 +202,7 @@ function parseKeyValues(text: string): Record<string, string> {
     if (eq > 0) {
       // Save the previous key-value pair, if any.
       if (currentKey !== null) {
-        result[currentKey] = currentValue.join(' ');
+        result[currentKey] = stripOuterQuotes(currentValue.join(' '));
       }
       currentKey = token.slice(0, eq);
       currentValue = [token.slice(eq + 1)];
@@ -201,7 +213,7 @@ function parseKeyValues(text: string): Record<string, string> {
     // Tokens without '=' and no active key are ignored.
   }
   if (currentKey !== null) {
-    result[currentKey] = currentValue.join(' ');
+    result[currentKey] = stripOuterQuotes(currentValue.join(' '));
   }
 
   return result;
@@ -441,20 +453,24 @@ function answersToProfileInput(answers: Record<string, string>): ProfileInput {
   }
   const tone = (answers.tone ?? '').trim();
   if (tone) input.tone = tone;
-  if (answers.codingConventions) {
+  if (answers.codingConventions !== undefined) {
     input.codingConventions = answers.codingConventions
       .split(',')
       .map((c) => c.trim())
       .filter((c) => c.length > 0);
   }
-  const commentStyle = (answers.commentStyle ?? '').trim();
-  if (commentStyle) input.commentStyle = commentStyle;
-  const documentationStyle = (answers.documentationStyle ?? '').trim();
-  if (documentationStyle) input.documentationStyle = documentationStyle;
-  const commitMessageStyle = (answers.commitMessageStyle ?? '').trim();
-  if (commitMessageStyle) input.commitMessageStyle = commitMessageStyle;
-  const prWritingStyle = (answers.prWritingStyle ?? '').trim();
-  if (prWritingStyle) input.prWritingStyle = prWritingStyle;
+  if (answers.commentStyle !== undefined) {
+    input.commentStyle = answers.commentStyle.trim();
+  }
+  if (answers.documentationStyle !== undefined) {
+    input.documentationStyle = answers.documentationStyle.trim();
+  }
+  if (answers.commitMessageStyle !== undefined) {
+    input.commitMessageStyle = answers.commitMessageStyle.trim();
+  }
+  if (answers.prWritingStyle !== undefined) {
+    input.prWritingStyle = answers.prWritingStyle.trim();
+  }
   return input;
 }
 
@@ -787,8 +803,19 @@ async function handleUpdate(context: Context, invocation: CommandInvocation): Pr
         return;
       }
       updates.explanationDepth = depth;
+    } else if (key === 'language' || key === 'tone') {
+      const trimmedVal = value.trim();
+      if (!trimmedVal) {
+        await reply(
+          context,
+          invocation.sessionID,
+          `Invalid ${key}: value cannot be empty.`,
+        );
+        return;
+      }
+      (updates as Record<string, string>)[key] = trimmedVal;
     } else {
-      (updates as Record<string, string>)[key] = value;
+      (updates as Record<string, string>)[key] = value.trim();
     }
   }
 
@@ -819,10 +846,26 @@ async function handleUpdate(context: Context, invocation: CommandInvocation): Pr
     try {
       await updateProfile(context.storage, developerId, updates, useRepo ? repoId : undefined);
       const scope = useRepo ? `repository ${repoId}` : 'global profile';
-      messages.push(
+      let msg =
         `Updated ${updateCount} preference(s) in ${scope} for ${developerId}.\n\n` +
-        'Changes take effect on the next AI request — no restart needed.',
-      );
+        'Changes take effect on the next AI request — no restart needed.';
+
+      if (!useRepo) {
+        const repoOverride = await readRepoOverrides(context.storage, developerId, repoId);
+        if (repoOverride) {
+          const shadowed = Object.keys(updates).filter(
+            (k) => repoOverride[k as keyof typeof repoOverride] !== undefined,
+          );
+          if (shadowed.length > 0) {
+            msg +=
+              `\n\nNote: This repository has override(s) for (${shadowed.join(', ')}) ` +
+              'which still take precedence here. Use `repo=true` to update the repo override, ' +
+              'or `/preferences reset scope=repo confirm=true` to clear repo overrides.';
+          }
+        }
+      }
+
+      messages.push(msg);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       await reply(
@@ -847,7 +890,14 @@ async function handleLearn(context: Context, invocation: CommandInvocation): Pro
   const repo = kv.repo === 'true' || kv.repo === '1' || tokens.has('repo');
   const overwrite = kv.overwrite === 'true' || kv.overwrite === '1' || tokens.has('overwrite');
 
-  const report = await learnPreferences(context, { preview, repo, overwrite });
+  let report;
+  try {
+    report = await learnPreferences(context, { preview, repo, overwrite });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    await reply(context, invocation.sessionID, `Failed to learn preferences: ${message}`);
+    return;
+  }
 
   const lines: string[] = [
     `## Developer Personalization — Learn (${report.scope})`,
@@ -909,30 +959,101 @@ async function handleGitHub(context: Context, invocation: CommandInvocation): Pr
   const { subcommand, args: subArgs } = parseSubcommand(args);
   const kv = parseKeyValues(subArgs);
 
+
   if (subcommand === 'connect' || subcommand === 'register') {
-    const mode = kv.mode === 'local' ? 'local' : 'remote';
-    try {
-      await registerGitHubMcpServer(context, { mode });
-      const status = await discoverGitHubMcp(context);
+    const rawMode = kv.mode?.toLowerCase();
+
+    if (rawMode !== undefined && rawMode !== 'local' && rawMode !== 'remote') {
       await reply(
         context,
         invocation.sessionID,
-        `## GitHub MCP — Registered (${mode})\n\n` +
-        `- Server: ${status.serverName ?? 'github'}\n` +
-        `- Status: ${status.status ?? 'pending'}\n` +
-        (status.repoSlug ? `- Repository: ${status.repoSlug}\n` : '') +
-        `\nIf status is \`needs_auth\`, authenticate via \`opencode mcp\` or your GitHub credentials.`,
+        `Invalid mode "${kv.mode}". Allowed values: remote, local.`,
       );
+      return;
+    }
+
+    const mode = rawMode === 'local' ? 'local' : 'remote';
+    const identity = kv.identity?.trim();
+
+    try {
+      if (
+        mode === 'remote' &&
+        !process.env.GITHUB_PAT?.trim() &&
+        !identity
+      ) {
+        await reply(
+          context,
+          invocation.sessionID,
+          'GitHub credentials are missing.\n\n' +
+          'Set GITHUB_PAT in the OpenCode environment before connecting, or configure an OpenCode identity command (for example `identity=github-cli` backed by `gh auth token`).',
+        );
+        return;
+      }
+
+      await registerGitHubMcpServer(context, {
+        mode,
+        ...(identity ? { identity } : {}),
+      });
+
+      const status = await discoverGitHubMcp(context);
+
+      const lines = [
+        '## GitHub MCP — Configuration updated',
+        `- Server: ${status.serverName ?? 'github'}`,
+        `- Mode: ${mode}`,
+        `- Server registered: ${status.serverRegistered ? 'yes' : 'no'}`,
+        `- Server connected: ${status.serverConnected ? 'yes' : 'no'}`,
+        `- Server status: ${status.status ?? 'pending'}`,
+        `- Tools available: ${status.toolsAvailable ? `yes (${status.tools.length})` : 'no'}`,
+      ];
+
+      if (status.repoSlug) {
+        lines.push(`- Repository: ${status.repoSlug}`);
+      }
+      if (status.error) {
+        lines.push(`- Server error: ${status.error}`);
+      }
+      if (status.mcpDiscoveryError) {
+        lines.push(`- MCP discovery error: ${status.mcpDiscoveryError}`);
+      }
+      if (status.toolDiscoveryError) {
+        lines.push(`- Tool discovery error: ${status.toolDiscoveryError}`);
+      }
+
+      if (status.serverConnected) {
+        lines.push(
+          '',
+          status.toolsAvailable
+            ? 'GitHub MCP is connected and its tools are available.'
+            : 'GitHub MCP is connected, but no GitHub tools were detected yet.',
+        );
+      } else if (status.toolsAvailable) {
+        lines.push(
+          '',
+          'GitHub tools are available, but the MCP server connection is not confirmed yet.',
+        );
+      } else {
+        lines.push(
+          '',
+          'Configuration was registered, but the connection is not confirmed yet.',
+          'Check the MCP server status in OpenCode.',
+        );
+      }
+
+      await reply(context, invocation.sessionID, lines.join('\n'));
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+
       await reply(
         context,
         invocation.sessionID,
-        `Failed to register GitHub MCP server: ${message}`,
+        `Failed to configure GitHub MCP: ${message}`,
       );
     }
+
     return;
   }
+
 
   const { developerId, repoId } = await resolveIds(context, invocation);
   const status = await discoverGitHubMcp(context);
@@ -941,12 +1062,19 @@ async function handleGitHub(context: Context, invocation: CommandInvocation): Pr
   const lines = [
     '## Developer Personalization — GitHub MCP',
     `- GitHub remote: ${status.repoSlug ?? '(not detected)'}`,
-    `- MCP configured: ${status.configured ? `yes (${status.serverName})` : 'no'}`,
-    `- MCP status: ${status.status ?? 'not configured'}`,
     `- GitHub MCP tools: ${status.tools.length > 0 ? status.tools.join(', ') : '(none)'}`,
+    `- MCP server registered: ${status.serverRegistered ? `yes (${status.serverName})` : 'no'}`,
+    `- MCP server connected: ${status.serverConnected ? 'yes' : 'no'}`,
+    `- MCP server status: ${status.status ?? 'not reported'}`,
   ];
   if (status.error) {
-    lines.push(`- Error: ${status.error}`);
+    lines.push(`- Server error: ${status.error}`);
+  }
+  if (status.mcpDiscoveryError) {
+    lines.push(`- MCP discovery error: ${status.mcpDiscoveryError}`);
+  }
+  if (status.toolDiscoveryError) {
+    lines.push(`- Tool discovery error: ${status.toolDiscoveryError}`);
   }
   if (signals) {
     lines.push(
@@ -958,7 +1086,7 @@ async function handleGitHub(context: Context, invocation: CommandInvocation): Pr
       ...(signals.commitMessageStyle ? [`- Inferred commit style: ${signals.commitMessageStyle}`] : []),
     );
   }
-  if (!status.configured) {
+  if (!status.serverRegistered && !status.toolsAvailable) {
     lines.push(
       '',
       'Run `/preferences github connect` to register the remote GitHub MCP server (or `/preferences github connect mode=local` for local `@modelcontextprotocol/server-github`).',
@@ -974,8 +1102,17 @@ async function handleReset(context: Context, invocation: CommandInvocation): Pro
   const args = extractArgs(invocation.prompt.text, 'preferences reset');
   const kv = parseKeyValues(args);
 
-  const scope = kv.scope ?? 'global';
+  const scope = (kv.scope ?? 'global').trim().toLowerCase();
   const confirm = kv.confirm === 'true' || kv.confirm === '1';
+
+  if (scope !== 'global' && scope !== 'repo') {
+    await reply(
+      context,
+      invocation.sessionID,
+      `Invalid reset scope: "${kv.scope}". Must be: global or repo.`,
+    );
+    return;
+  }
 
   if (!confirm) {
     const target = scope === 'repo' ? `repository overrides for ${repoId}` : 'global profile';
@@ -1022,11 +1159,11 @@ function withContext(handler: CommandHandler, context: Context): (input: Command
 /** Parse the subcommand and remaining args from invocation prompt text. */
 function parseSubcommand(text: string): { subcommand: string; args: string } {
   const trimmed = text.trim();
-  const space = trimmed.indexOf(' ');
-  if (space === -1) {
-    return { subcommand: trimmed.toLowerCase(), args: '' };
+  const match = trimmed.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+  if (!match) {
+    return { subcommand: '', args: '' };
   }
-  return { subcommand: trimmed.slice(0, space).toLowerCase(), args: trimmed.slice(space + 1).trim() };
+  return { subcommand: match[1].toLowerCase(), args: (match[2] ?? '').trim() };
 }
 
 /** Single preference command that dispatches to subcommand handlers. */
@@ -1034,10 +1171,9 @@ async function handlePreferencesCommand(
   context: Context,
   invocation: CommandInvocation,
 ): Promise<void> {
-  // Strip the /preferences command prefix, then parse the subcommand.
-  const text = invocation.prompt.text;
-  const prefix = '/preferences';
-  const rest = text.startsWith(prefix) ? text.slice(prefix.length).trim() : text;
+  // Strip the /preferences command prefix (case-insensitive), then parse the subcommand.
+  const text = invocation.prompt.text.trim();
+  const rest = text.replace(/^\/preferences(?=\s|$)/i, '').trim();
   const { subcommand, args } = parseSubcommand(rest);
 
   // Replace prompt.text with remaining args so subcommand handlers can use extractArgs

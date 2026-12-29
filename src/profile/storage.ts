@@ -33,7 +33,28 @@ import {
   nowIso,
   safeProfile,
   safeRepoOverride,
+  stripUndefined,
 } from './schema.js';
+
+/** Per-key async lock to serialize read-modify-write storage operations. */
+const keyLocks = new Map<string, Promise<unknown>>();
+
+async function withKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = keyLocks.get(key) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  const settled = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  keyLocks.set(key, settled);
+  try {
+    return await next;
+  } finally {
+    if (keyLocks.get(key) === settled) {
+      keyLocks.delete(key);
+    }
+  }
+}
 
 /** Stored value type, derived from the verified StorageDomain.set signature. */
 type StoredValue = Parameters<StorageDomain['set']>[1];
@@ -84,15 +105,17 @@ export async function createProfile(
   repoId?: string,
 ): Promise<DeveloperProfile | RepoOverride> {
   const key = repoId ? repoProfileKey(developerId, repoId) : globalProfileKey(developerId);
-  const existing = await storage.get(key);
-  if (existing !== undefined) {
-    throw new Error(`Profile already exists at ${key}`);
-  }
-  const stored = repoId
-    ? buildRepoOverride(developerId, input)
-    : buildProfile(developerId, input);
-  await storage.set(key, stored as unknown as StoredValue);
-  return stored;
+  return withKeyLock(key, async () => {
+    const existing = await storage.get(key);
+    if (existing !== undefined) {
+      throw new Error(`Profile already exists at ${key}`);
+    }
+    const stored = repoId
+      ? buildRepoOverride(developerId, input)
+      : buildProfile(developerId, input);
+    await storage.set(key, stored as unknown as StoredValue);
+    return stored;
+  });
 }
 
 /**
@@ -108,30 +131,33 @@ export async function updateProfile(
   repoId?: string,
 ): Promise<DeveloperProfile | RepoOverride> {
   const key = repoId ? repoProfileKey(developerId, repoId) : globalProfileKey(developerId);
+  const cleanUpdates = stripUndefined(updates);
 
-  if (repoId) {
-    const existing = await readRepoOverrides(storage, developerId, repoId);
-    const merged: RepoOverride = {
+  return withKeyLock(key, async () => {
+    if (repoId) {
+      const existing = await readRepoOverrides(storage, developerId, repoId);
+      const merged: RepoOverride = {
+        developerId,
+        ...(existing ? stripUndefined(existing) : {}),
+        ...cleanUpdates,
+        updatedAt: nowIso(),
+        schemaVersion: SCHEMA_VERSION,
+      };
+      await storage.set(key, merged as unknown as StoredValue);
+      return merged;
+    }
+
+    const existing = await readProfile(storage, developerId);
+    const merged: DeveloperProfile = {
+      ...(existing ?? buildProfile(developerId)),
+      ...cleanUpdates,
       developerId,
-      ...(existing ?? {}),
-      ...updates,
       updatedAt: nowIso(),
       schemaVersion: SCHEMA_VERSION,
     };
     await storage.set(key, merged as unknown as StoredValue);
     return merged;
-  }
-
-  const existing = await readProfile(storage, developerId);
-  const merged: DeveloperProfile = {
-    ...(existing ?? buildProfile(developerId)),
-    ...updates,
-    developerId,
-    updatedAt: nowIso(),
-    schemaVersion: SCHEMA_VERSION,
-  };
-  await storage.set(key, merged as unknown as StoredValue);
-  return merged;
+  });
 }
 
 /**
@@ -158,16 +184,24 @@ export async function resolveEffectiveProfile(
 
   const repoOverride = await readRepoOverrides(storage, developerId, repoId);
   if (!repoOverride) {
-    return base;
+    return {
+      ...base,
+      codingConventions: [...base.codingConventions],
+    };
   }
 
-  return {
+  const cleanOverride = stripUndefined(repoOverride);
+  const merged = {
     ...base,
-    ...repoOverride,
+    ...cleanOverride,
     developerId,
     schemaVersion: SCHEMA_VERSION,
     updatedAt: nowIso(),
   } as DeveloperProfile;
+  return {
+    ...merged,
+    codingConventions: [...merged.codingConventions],
+  };
 }
 
 /**
@@ -180,10 +214,12 @@ export async function resetProfile(
   repoId?: string,
 ): Promise<boolean> {
   const key = repoId ? repoProfileKey(developerId, repoId) : globalProfileKey(developerId);
-  const existing = await storage.get(key);
-  if (existing === undefined) {
-    return false;
-  }
-  await storage.remove(key);
-  return true;
+  return withKeyLock(key, async () => {
+    const existing = await storage.get(key);
+    if (existing === undefined) {
+      return false;
+    }
+    await storage.remove(key);
+    return true;
+  });
 }

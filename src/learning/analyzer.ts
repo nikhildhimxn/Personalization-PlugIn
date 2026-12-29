@@ -517,9 +517,15 @@ export async function learnPreferences(
     }
   }
 
-  if (githubStatus.configured) {
+  if (githubStatus.serverRegistered) {
     evidence.push(
-      `GitHub MCP server "${githubStatus.serverName}" is ${githubStatus.status}` +
+      `GitHub MCP server "${githubStatus.serverName}" is ${githubStatus.status ?? 'unknown'}` +
+      (githubStatus.toolsAvailable ? ` with ${githubStatus.tools.length} tool(s) available` : '') +
+      (githubStatus.repoSlug ? ` (${githubStatus.repoSlug})` : ''),
+    );
+  } else if (githubStatus.toolsAvailable) {
+    evidence.push(
+      `GitHub MCP tools are available (${githubStatus.tools.length})` +
       (githubStatus.repoSlug ? ` (${githubStatus.repoSlug})` : ''),
     );
   } else if (githubStatus.repoSlug) {

@@ -146,8 +146,41 @@ status/tools, and observed PR/commit style signals:
 ```sh
 /preferences github
 /preferences github connect
+/preferences github connect identity=github-cli
 /preferences github connect mode=local
 ```
+
+`/preferences github connect` registers the official remote GitHub MCP server by
+default. Remote authentication uses `GITHUB_PAT` from the OpenCode environment,
+or an OpenCode identity token command such as the GitHub CLI (`gh auth token`).
+The identity option avoids storing a PAT in repository config:
+
+```json
+{
+  "experimental": { "identities": true },
+  "identities": {
+    "github-cli": {
+      "type": "command",
+      "name": "GitHub CLI",
+      "command": ["gh", "auth", "token"]
+    }
+  },
+  "mcp": {
+    "servers": {
+      "github": {
+        "type": "remote",
+        "url": "https://api.githubcopilot.com/mcp/",
+        "identity": "github-cli",
+        "oauth": false
+      }
+    }
+  }
+}
+```
+
+`mode=local` uses the legacy `@modelcontextprotocol/server-github` package,
+which does not provide branch listing and requires an authenticated code-search
+token. Prefer the remote mode for the full GitHub MCP toolset.
 
 ### `/preferences reset`
 
@@ -203,8 +236,10 @@ npm test          # compile & run unit tests
 - Command naming convention (`preferences` with subcommand dispatch) follows
   the verified OpenCode `CommandDefinition.name` API. If OpenCode changes its
   slash-command parsing, command names may need adjustment.
-- GitHub MCP authentication (OAuth or `GITHUB_PERSONAL_ACCESS_TOKEN`) must still be
-  completed in OpenCode when connecting a GitHub MCP server.
+- GitHub MCP authentication must be completed through OpenCode before connecting:
+  set `GITHUB_PAT` in the OpenCode environment or configure an identity token command
+  (for example `gh auth token`). The legacy local server lacks branch listing and
+  authenticated code search; use the default remote mode.
 
 ## License
 

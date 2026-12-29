@@ -91,10 +91,11 @@ export const nowIso = (): string => new Date().toISOString();
  * Useful for constructing defaults when no stored profile exists.
  */
 export function buildProfile(developerId: string, input: ProfileInput = {}): DeveloperProfile {
+  const cleanInput = stripUndefined(input);
   return {
     developerId,
     ...DEFAULT_PROFILE,
-    ...input,
+    ...cleanInput,
     updatedAt: nowIso(),
     schemaVersion: SCHEMA_VERSION,
   } as DeveloperProfile;
@@ -121,11 +122,23 @@ export interface RepoOverride {
   readonly schemaVersion: number;
 }
 
+/** Remove keys whose value is `undefined` so spreads never clobber base fields. */
+export function stripUndefined<T extends object>(obj: T): Partial<T> {
+  const result: Partial<T> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value !== undefined) {
+      (result as Record<string, unknown>)[key] = value;
+    }
+  }
+  return result;
+}
+
 /** Build a repository override from an identity and the explicitly-set fields. */
 export function buildRepoOverride(developerId: string, input: ProfileInput = {}): RepoOverride {
+  const cleanInput = stripUndefined(input);
   return {
     developerId,
-    ...input,
+    ...cleanInput,
     updatedAt: nowIso(),
     schemaVersion: SCHEMA_VERSION,
   } as RepoOverride;
@@ -152,7 +165,7 @@ export function isRepoOverride(value: unknown): value is RepoOverride {
     return false;
   }
   const p = value as Record<string, unknown>;
-  if (typeof p.developerId !== 'string') {
+  if (typeof p.developerId !== 'string' || p.developerId.trim().length === 0) {
     return false;
   }
   const known = new Set(OVERRIDE_FIELDS);
@@ -162,20 +175,25 @@ export function isRepoOverride(value: unknown): value is RepoOverride {
       return false;
     }
   }
-  if (p.language !== undefined && typeof p.language !== 'string') return false;
+  if (p.language !== undefined && (typeof p.language !== 'string' || p.language.trim().length === 0)) return false;
   if (p.explanationDepth !== undefined && !['brief', 'medium', 'detailed'].includes(p.explanationDepth as string)) {
     return false;
   }
-  if (p.tone !== undefined && typeof p.tone !== 'string') return false;
+  if (p.tone !== undefined && (typeof p.tone !== 'string' || p.tone.trim().length === 0)) return false;
   if (p.codingConventions !== undefined) {
     if (!Array.isArray(p.codingConventions) || !p.codingConventions.every((c) => typeof c === 'string')) {
       return false;
     }
   }
-  for (const f of ['commentStyle', 'documentationStyle', 'commitMessageStyle', 'prWritingStyle', 'source', 'updatedAt']) {
+  if (p.source !== undefined && p.source !== 'manual' && p.source !== 'inferred') {
+    return false;
+  }
+  for (const f of ['commentStyle', 'documentationStyle', 'commitMessageStyle', 'prWritingStyle', 'updatedAt']) {
     if (p[f] !== undefined && typeof p[f] !== 'string') return false;
   }
-  if (p.schemaVersion !== undefined && typeof p.schemaVersion !== 'number') return false;
+  if (p.schemaVersion !== undefined && (typeof p.schemaVersion !== 'number' || !Number.isFinite(p.schemaVersion))) {
+    return false;
+  }
   return true;
 }
 
@@ -208,6 +226,18 @@ export function isDeveloperProfile(value: unknown): value is DeveloperProfile {
     }
   }
 
+  if (
+    (p.developerId as string).trim().length === 0 ||
+    (p.language as string).trim().length === 0 ||
+    (p.tone as string).trim().length === 0
+  ) {
+    return false;
+  }
+
+  if (p.source !== 'manual' && p.source !== 'inferred') {
+    return false;
+  }
+
   if (!['brief', 'medium', 'detailed'].includes(p.explanationDepth as string)) {
     return false;
   }
@@ -216,7 +246,7 @@ export function isDeveloperProfile(value: unknown): value is DeveloperProfile {
     return false;
   }
 
-  if (typeof p.schemaVersion !== 'number') {
+  if (typeof p.schemaVersion !== 'number' || !Number.isFinite(p.schemaVersion)) {
     return false;
   }
 

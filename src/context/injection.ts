@@ -40,6 +40,41 @@ export interface ContextInjectionDeps {
   readonly loadProfile: (developerId: string, repoId: string) => Promise<DeveloperProfile | null>;
 }
 
+const PERSONALIZATION_HEADER = '## Developer Personalization Preferences';
+
+const LANGUAGE_LABELS: Record<string, string> = {
+  en: 'English',
+  hi: 'Hindi',
+  pa: 'Punjabi',
+  es: 'Spanish',
+  de: 'German',
+  fr: 'French',
+  ja: 'Japanese',
+  zh: 'Chinese',
+  pt: 'Portuguese',
+  ko: 'Korean',
+  it: 'Italian',
+  ru: 'Russian',
+  ar: 'Arabic',
+};
+
+function formatLanguageDirective(language: string): string {
+  const trimmed = language.trim();
+  const label = LANGUAGE_LABELS[trimmed.toLowerCase()];
+  return label ? `${label} (${trimmed})` : trimmed;
+}
+
+function isPunjabiLanguage(language: string): boolean {
+  const normalized = language.trim().toLowerCase();
+  return normalized === 'pa' || normalized === 'punjabi';
+}
+
+const DEPTH_GUIDANCE: Record<DeveloperProfile['explanationDepth'], string> = {
+  brief: 'Keep explanations concise and to the point; focus on the answer and key steps without lengthy background.',
+  medium: 'Provide balanced explanations with key reasoning and context, avoiding unnecessary verbosity.',
+  detailed: 'Provide thorough, step-by-step explanations including rationale, trade-offs, and relevant context.',
+};
+
 /**
  * Build a concise, structured preference instruction from a developer profile.
  *
@@ -48,8 +83,36 @@ export interface ContextInjectionDeps {
  * framed as guidance, never as mandates that override repository standards.
  */
 export function buildPreferenceInstruction(profile: DeveloperProfile): SystemPart {
+  const languageLabel = formatLanguageDirective(profile.language);
+  const punjabiScriptNote = isPunjabiLanguage(profile.language)
+    ? ' Use Gurmukhi script (ਪੰਜਾਬੀ) only — do NOT respond in Hindi or Devanagari script.'
+    : '';
+  const guidanceLines = [
+    `- Language: You MUST write your entire natural-language response in ${languageLabel} (even if the user writes in another language or earlier turns in this conversation used a different language), while keeping code, file paths, identifiers, and technical terms accurate.${punjabiScriptNote} Only switch languages if the user explicitly asks you to reply in a different language or a mandatory repository rule requires it.`,
+    `- Explanation depth: ${DEPTH_GUIDANCE[profile.explanationDepth]}`,
+    `- Tone: Adopt a "${profile.tone}" communication tone across your responses.`,
+  ];
+
+  if (profile.codingConventions.length > 0) {
+    guidanceLines.push(
+      `- Coding conventions: Follow these conventions when writing or editing code: ${profile.codingConventions.join('; ')}.`,
+    );
+  }
+  if (profile.commentStyle) {
+    guidanceLines.push(`- Comment style: Use "${profile.commentStyle}" when adding or updating code comments.`);
+  }
+  if (profile.documentationStyle) {
+    guidanceLines.push(`- Documentation style: Use "${profile.documentationStyle}" when writing documentation.`);
+  }
+  if (profile.commitMessageStyle) {
+    guidanceLines.push(`- Commit message style: Format commit messages using "${profile.commitMessageStyle}".`);
+  }
+  if (profile.prWritingStyle) {
+    guidanceLines.push(`- PR writing style: Structure pull request descriptions using "${profile.prWritingStyle}".`);
+  }
+
   const lines = [
-    '## Developer Personalization Preferences',
+    PERSONALIZATION_HEADER,
     '',
     `- Language: ${profile.language}`,
     `- Explanation depth: ${profile.explanationDepth}`,
@@ -62,20 +125,34 @@ export function buildPreferenceInstruction(profile: DeveloperProfile): SystemPar
     `- Commit message style: ${profile.commitMessageStyle || 'none specified'}`,
     `- PR writing style: ${profile.prWritingStyle || 'none specified'}`,
     '',
-    `IMPORTANT: You MUST write your entire natural-language response in ${profile.language} (even if the user writes their prompt in English or another language), while keeping code, file paths, identifiers, and technical terms accurate. Only switch languages if the user explicitly asks you to reply in a different language or a mandatory repository rule requires it.`,
+    '### Behavioral Guidance',
+    ...guidanceLines,
     '',
-    'These are your saved personal preferences. Apply them unless they conflict',
-    'with mandatory repository standards, project rules, or explicit user instructions.',
+    'These are your saved personal preferences. Apply them by default (superseding any',
+    'earlier-turn style in this session), unless they conflict with mandatory repository',
+    'standards, project rules, or explicit user instructions in the current request.',
   ];
   // SystemPart is structurally { type: "text", text: string, cache?, metadata? }.
   // Constructing a plain object literal avoids a runtime import of @opencode/ai.
   return { type: 'text' as const, text: lines.join('\n') };
 }
 
+function isPersonalizationPart(part: SystemPart): boolean {
+  return (
+    part !== null &&
+    typeof part === 'object' &&
+    part.type === 'text' &&
+    typeof part.text === 'string' &&
+    part.text.startsWith(PERSONALIZATION_HEADER)
+  );
+}
+
 /**
  * Load the effective profile for the given developer and repository and push a
  * preference instruction onto the request's system instructions.
  *
+ * Removes any stale personalization instruction part first so repeated hook
+ * invocations never produce duplicate or contradictory instructions.
  * Falls back to a defaults-only profile when nothing is stored or when loading
  * fails, so the request is never broken by missing or invalid profile data.
  */
@@ -83,6 +160,10 @@ export async function injectProfileIntoContext(
   input: SessionContext,
   deps: ContextInjectionDeps,
 ): Promise<void> {
+  if (!input || !Array.isArray(input.system)) {
+    return;
+  }
+
   let profile: DeveloperProfile | null = null;
   try {
     const developerId = await deps.resolveDeveloperId();
@@ -95,6 +176,13 @@ export async function injectProfileIntoContext(
 
   if (!profile) {
     profile = buildProfile('unknown-developer');
+  }
+
+  // Remove any prior personalization part to avoid duplicates or stale state.
+  for (let i = input.system.length - 1; i >= 0; i--) {
+    if (isPersonalizationPart(input.system[i])) {
+      input.system.splice(i, 1);
+    }
   }
 
   input.system.push(buildPreferenceInstruction(profile));

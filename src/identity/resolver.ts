@@ -100,6 +100,16 @@ export async function clearManualIdentity(
 }
 
 const FALLBACK_IDENTITY = 'unknown-developer';
+const FALLBACK_REPO_ID = 'unknown-repository';
+// Accepts standard emails (alice@example.com) and valid local Git identities
+// with single-label hostnames (alice@localhost), while rejecting strings
+// without a local part, '@' separator, or domain (e.g. 'not-an-email', '<>').
+const EMAIL_PATTERN = /^[^\s@<>]+@[^\s@<>]+$/;
+
+/** Check whether a raw Git email looks like a valid email address. */
+function isValidEmail(value: string): boolean {
+  return EMAIL_PATTERN.test(value.trim());
+}
 
 /** Internal result of resolving a developer identity. */
 export interface DeveloperIdentityResult {
@@ -145,7 +155,7 @@ export async function resolveDeveloperIdentity(
   const { cwd, gitIdentity } = options;
 
   // Determine the working directory for Git commands.
-  const gitCwd = cwd ?? context.location.project.directory;
+  const gitCwd = cwd ?? context.location?.project?.directory;
 
   // 1. Git user.email (real detection or test override)
   let email: string | null = null;
@@ -153,36 +163,42 @@ export async function resolveDeveloperIdentity(
   if (gitIdentity) {
     email = gitIdentity.email;
     name = gitIdentity.name;
-  } else {
+  } else if (gitCwd) {
     const detected = await detectGitIdentity(gitCwd);
     email = detected.email;
     name = detected.name;
   }
 
-  if (email) {
-    return {
-      developerId: normalizeIdentity(email),
-      source: 'git-email',
-      gitEmail: email,
-      gitName: name,
-    };
+  if (email && isValidEmail(email)) {
+    const normalizedEmail = normalizeIdentity(email);
+    if (isValidNormalizedIdentity(normalizedEmail)) {
+      return {
+        developerId: normalizedEmail,
+        source: 'git-email',
+        gitEmail: email.trim(),
+        gitName: name,
+      };
+    }
   }
 
   // 2. Git user.name
   if (name) {
-    return {
-      developerId: normalizeIdentity(name),
-      source: 'git-name',
-      gitEmail: email,
-      gitName: name,
-    };
+    const normalizedName = normalizeIdentity(name);
+    if (isValidNormalizedIdentity(normalizedName)) {
+      return {
+        developerId: normalizedName,
+        source: 'git-name',
+        gitEmail: email,
+        gitName: name.trim(),
+      };
+    }
   }
 
   // 3. Manual fallback - read from persistent, context-scoped storage
   // (survives restarts; no module-level singleton that could leak across
   // sessions or projects).
   const manual = await getManualIdentity(context);
-  if (manual) {
+  if (manual && isValidNormalizedIdentity(manual)) {
     return { developerId: manual, source: 'manual', gitEmail: null, gitName: null };
   }
 
@@ -202,10 +218,12 @@ export async function resolveDeveloperIdentity(
 export function resolveRepositoryIdentity(
   context: Context,
 ): RepositoryIdentityResult {
-  const { project } = context.location;
+  const project = context.location?.project;
+  const directory = project?.directory ?? '';
+  const normalized = normalizeRepoId(directory);
   return {
-    repoId: normalizeRepoId(project.directory),
-    directory: project.directory,
-    canonical: project.canonical ?? null,
+    repoId: isValidNormalizedRepoId(normalized) ? normalized : FALLBACK_REPO_ID,
+    directory,
+    canonical: project?.canonical ?? null,
   };
 }
