@@ -1,6 +1,6 @@
 {
   "name": "developer-personalization",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "OpenCode plugin for developer personalization — global developer profile with repository-specific overrides",
   "type": "module",
   "main": "dist/index.js",
