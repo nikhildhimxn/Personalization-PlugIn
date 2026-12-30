@@ -259,31 +259,44 @@ export async function registerGitHubMcpServer(
 ): Promise<Registration> {
   const serverName = options.serverName ?? GITHUB_MCP_SERVER_NAME;
   const mode = options.mode ?? 'remote';
+  const pat = process.env.GITHUB_PAT?.trim();
 
-  const config: Mcp.ServerConfig =
-    mode === 'local'
-      ? ({
-          type: 'local',
-          command: ['npx', '-y', '@modelcontextprotocol/server-github'],
-          environment: {
-            GITHUB_PERSONAL_ACCESS_TOKEN: '{env:GITHUB_PAT}',
-          },
-        } as unknown as Mcp.ServerConfig)
-      : options.identity
-        ? ({
-            type: 'remote',
-            url: options.url ?? GITHUB_REMOTE_MCP_URL,
-            oauth: false,
-            identity: options.identity,
-          } as unknown as Mcp.ServerConfig)
-        : ({
-            type: 'remote',
-            url: options.url ?? GITHUB_REMOTE_MCP_URL,
-            oauth: false,
-            headers: {
-              Authorization: 'Bearer {env:GITHUB_PAT}',
-            },
-          } as unknown as Mcp.ServerConfig);
+  let config: Mcp.ServerConfig;
+  if (mode === 'local') {
+    if (!pat) {
+      throw new Error(
+        'GitHub credentials are missing: set GITHUB_PAT in the OpenCode environment before connecting.',
+      );
+    }
+    config = {
+      type: 'local',
+      command: ['npx', '-y', '@modelcontextprotocol/server-github'],
+      environment: {
+        GITHUB_PERSONAL_ACCESS_TOKEN: pat,
+      },
+    } as unknown as Mcp.ServerConfig;
+  } else if (options.identity) {
+    config = {
+      type: 'remote',
+      url: options.url ?? GITHUB_REMOTE_MCP_URL,
+      oauth: false,
+      identity: options.identity,
+    } as unknown as Mcp.ServerConfig;
+  } else {
+    if (!pat) {
+      throw new Error(
+        'GitHub credentials are missing: set GITHUB_PAT in the OpenCode environment before connecting, or pass an OpenCode identity (for example `identity=github-cli`).',
+      );
+    }
+    config = {
+      type: 'remote',
+      url: options.url ?? GITHUB_REMOTE_MCP_URL,
+      oauth: false,
+      headers: {
+        Authorization: `Bearer ${pat}`,
+      },
+    } as unknown as Mcp.ServerConfig;
+  }
 
   const registration = await context.mcp.transform((editor) => {
     editor.set(serverName, config);

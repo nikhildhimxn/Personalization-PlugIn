@@ -246,7 +246,10 @@ test('/preferences github reports available tools without claiming the server is
   assert.doesNotMatch(output, /\/preferences github connect/);
 });
 
-test('registerGitHubMcpServer configures local and remote servers with environment placeholders', async () => {
+test('registerGitHubMcpServer configures local and remote servers with resolved GITHUB_PAT and validates missing PAT', async () => {
+  const previousPat = process.env.GITHUB_PAT;
+  const testPat = '  fake-test-pat-value  ';
+  const expectedPat = 'fake-test-pat-value';
   const mcpStore = new Map<string, Record<string, unknown>>();
   let reloadCount = 0;
   const context = {
@@ -266,28 +269,50 @@ test('registerGitHubMcpServer configures local and remote servers with environme
     },
   } as unknown as Context;
 
-  await registerGitHubMcpServer(context, { mode: 'remote' });
-  const remote = mcpStore.get('github');
-  assert.equal(remote?.type, 'remote');
-  assert.equal(remote?.url, 'https://api.githubcopilot.com/mcp/');
-  assert.equal(remote?.oauth, false);
-  assert.deepEqual(remote?.headers, { Authorization: 'Bearer {env:GITHUB_PAT}' });
+  try {
+    process.env.GITHUB_PAT = testPat;
 
-  await registerGitHubMcpServer(context, { mode: 'local' });
-  const local = mcpStore.get('github');
-  assert.equal(local?.type, 'local');
-  assert.deepEqual(local?.command, ['npx', '-y', '@modelcontextprotocol/server-github']);
-  assert.deepEqual(local?.environment, { GITHUB_PERSONAL_ACCESS_TOKEN: '{env:GITHUB_PAT}' });
-  assert.equal(reloadCount, 2);
+    await registerGitHubMcpServer(context, { mode: 'remote' });
+    const remote = mcpStore.get('github');
+    assert.equal(remote?.type, 'remote');
+    assert.equal(remote?.url, 'https://api.githubcopilot.com/mcp/');
+    assert.equal(remote?.oauth, false);
+    assert.deepEqual(remote?.headers, { Authorization: `Bearer ${expectedPat}` });
 
-  await registerGitHubMcpServer(context, { mode: 'remote', identity: 'github-cli' });
-  const identityRemote = mcpStore.get('github');
-  assert.equal(identityRemote?.type, 'remote');
-  assert.equal(identityRemote?.url, 'https://api.githubcopilot.com/mcp/');
-  assert.equal(identityRemote?.oauth, false);
-  assert.equal(identityRemote?.identity, 'github-cli');
-  assert.equal('headers' in (identityRemote ?? {}), false);
-  assert.equal(reloadCount, 3);
+    await registerGitHubMcpServer(context, { mode: 'local' });
+    const local = mcpStore.get('github');
+    assert.equal(local?.type, 'local');
+    assert.deepEqual(local?.command, ['npx', '-y', '@modelcontextprotocol/server-github']);
+    assert.deepEqual(local?.environment, { GITHUB_PERSONAL_ACCESS_TOKEN: expectedPat });
+    assert.equal(reloadCount, 2);
+
+    delete process.env.GITHUB_PAT;
+
+    await assert.rejects(
+      () => registerGitHubMcpServer(context, { mode: 'remote' }),
+      /GITHUB_PAT/,
+    );
+    await assert.rejects(
+      () => registerGitHubMcpServer(context, { mode: 'local' }),
+      /GITHUB_PAT/,
+    );
+    assert.equal(reloadCount, 2);
+
+    await registerGitHubMcpServer(context, { mode: 'remote', identity: 'github-cli' });
+    const identityRemote = mcpStore.get('github');
+    assert.equal(identityRemote?.type, 'remote');
+    assert.equal(identityRemote?.url, 'https://api.githubcopilot.com/mcp/');
+    assert.equal(identityRemote?.oauth, false);
+    assert.equal(identityRemote?.identity, 'github-cli');
+    assert.equal('headers' in (identityRemote ?? {}), false);
+    assert.equal(reloadCount, 3);
+  } finally {
+    if (previousPat === undefined) {
+      delete process.env.GITHUB_PAT;
+    } else {
+      process.env.GITHUB_PAT = previousPat;
+    }
+  }
 });
 
 test('/preferences github connect identity=github-cli works without GITHUB_PAT', async () => {
@@ -417,7 +442,17 @@ test('discoverGitHubMcp, registerGitHubMcpServer, hooks, and /preferences github
   assert.equal(initial.serverRegistered, false);
   assert.equal(initial.serverConnected, false);
 
-  await registerGitHubMcpServer(context, { mode: 'remote' });
+  const previousPat = process.env.GITHUB_PAT;
+  process.env.GITHUB_PAT = 'fake-integration-pat';
+  try {
+    await registerGitHubMcpServer(context, { mode: 'remote' });
+  } finally {
+    if (previousPat === undefined) {
+      delete process.env.GITHUB_PAT;
+    } else {
+      process.env.GITHUB_PAT = previousPat;
+    }
+  }
   assert.equal(reloaded, true);
 
   const connected = await discoverGitHubMcp(context);
